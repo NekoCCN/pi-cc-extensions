@@ -96,6 +96,84 @@ function deferred() {
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
+test("footer keeps rendering during guarded session reads and drops stale results", async (t) => {
+	const { cwd } = repository(t);
+	const previous = { ...config };
+	setConfig(normalizeConfig({ footerNerdIcons: false, footerSessionTokens: true }));
+	t.after(() => setConfig(previous));
+	let leaf = "old";
+	let renders = 0;
+	const requests = new Map<
+		string,
+		{ resolve: (value: unknown[]) => void; reject: (reason: Error) => void }
+	>();
+	function read() {
+		const promise = new Promise<unknown[]>((resolve, reject) =>
+			requests.set(leaf, { resolve, reject }),
+		);
+		Object.defineProperty(promise, Symbol.iterator, {
+			get() {
+				throw new Error("Session entries must be awaited");
+			},
+		});
+		return promise;
+	}
+	let footer!: { render(width: number): string[]; dispose(): void };
+	applyCustomFooter({
+		cwd,
+		hasUI: true,
+		getContextUsage: () => undefined,
+		sessionManager: {
+			getLeafId: () => leaf,
+			getSessionName: () => undefined,
+			getEntries: read,
+			getBranch: async () => [],
+		},
+		ui: {
+			setFooter(factory: (...args: any[]) => typeof footer) {
+				footer = factory(
+					{
+						requestRender: () => {
+							renders++;
+						},
+					},
+					{
+						fg: (_color: string, text: string) => text,
+						getThinkingBorderColor: () => (text: string) => text,
+					},
+					{
+						getGitBranch: () => null,
+						getExtensionStatuses: () => new Map(),
+						onBranchChange: () => () => {},
+					},
+				);
+			},
+		},
+	} as never);
+	t.after(() => footer.dispose());
+	const lines = () => footer.render(200).join("\n");
+	const usage = (totalTokens: number) => [{ type: "usage", usage: { totalTokens } }];
+	assert.ok(lines().length);
+	const beforeRefresh = renders;
+	leaf = "current";
+	assert.doesNotMatch(lines(), /432/);
+	requests.get("current")?.resolve(usage(432));
+	await tick();
+	assert.ok(renders > beforeRefresh);
+	requests.get("old")?.resolve(usage(876));
+	await tick();
+	assert.match(lines(), /432/);
+	assert.doesNotMatch(lines(), /876/);
+	leaf = "disposed";
+	lines();
+	assert.ok(requests.has(leaf));
+	footer.dispose();
+	const afterDispose = renders;
+	requests.get(leaf)?.reject(new Error("session disposed"));
+	await tick();
+	assert.equal(renders, afterDispose);
+});
+
 function refresherFixture(t: test.TestContext) {
 	let mode: FooterGitStatsMode = "working";
 	const requests: Array<

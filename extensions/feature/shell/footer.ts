@@ -486,9 +486,9 @@ const createCustomFooterFactory =
 			return theme.fg(color, "█".repeat(filled)) + theme.fg("dim", "░".repeat(BAR_WIDTH - filled));
 		};
 
+		type SessionEntries = Awaited<ReturnType<typeof ctx.sessionManager.getEntries>>;
 		// pi-cc-status showCachePercent：最近一条助手消息的 cacheRead 占比
-		const getCachePct = (): number => {
-			const branch = ctx.sessionManager.getBranch();
+		const getCachePct = (branch: SessionEntries): number => {
 			for (let i = branch.length - 1; i >= 0; i--) {
 				const e = branch[i];
 				if (e.type !== "message" || e.message.role !== "assistant") continue;
@@ -500,32 +500,10 @@ const createCustomFooterFactory =
 			return 0;
 		};
 
-		// 三个会话统计每帧重算会全量遍历 session，长会话把 pi 钉在 100% CPU（issue #80）。
-		// leaf/model/thinking 任一变化立即重算；不变时 1s TTL，流式期间每秒刷新一次。
-		const SESSION_STATS_TTL_MS = 1_000;
-		let statsMemoKey = "";
-		let statsMemoAt = 0;
-		let statsMemo:
-			| {
-					contextUsage: ReturnType<typeof ctx.getContextUsage>;
-					cost: number;
-					tokens: number;
-					cachePct: number;
-			  }
-			| undefined;
-		const sessionStats = () => {
-			const model = ctx.model;
-			const key = `${ctx.sessionManager.getLeafId() ?? ""}|${model?.provider}/${model?.id}|${ctx.thinkingLevel ?? ""}`;
-			if (
-				statsMemo &&
-				key === statsMemoKey &&
-				performance.now() - statsMemoAt < SESSION_STATS_TTL_MS
-			) {
-				return statsMemo;
-			}
+		const measureUsage = (entries: SessionEntries, branch: SessionEntries) => {
 			let cost = 0;
 			let tokens = 0;
-			for (const entry of ctx.sessionManager.getEntries()) {
+			for (const entry of entries) {
 				if (entry.type === "message") {
 					const m = entry.message;
 					if (m.role === "assistant") cost += m.usage?.cost?.total || 0;
@@ -540,15 +518,49 @@ const createCustomFooterFactory =
 				}
 				tokens += sessionEntryTokens(entry);
 			}
-			statsMemo = {
-				contextUsage: ctx.getContextUsage(),
-				cost,
-				tokens,
-				cachePct: getCachePct(),
-			};
-			statsMemoKey = key;
-			statsMemoAt = performance.now();
-			return statsMemo;
+			return { cost, tokens, cachePct: getCachePct(branch) };
+		};
+
+		// Render synchronously. OmO reads session bodies asynchronously; only the current
+		// footer and leaf can publish the result. Rate-limit transcript reads (issue #80).
+		const SESSION_STATS_TTL_MS = 1_000;
+		const emptyStats = { cost: 0, tokens: 0, cachePct: 0 };
+		const statsKey = () =>
+			`${ctx.sessionManager.getLeafId() ?? ""}|${ctx.model?.provider}/${ctx.model?.id}|${ctx.thinkingLevel ?? ""}`;
+		let statsMemo = { key: "", attemptedAt: -Infinity, pending: false, usage: emptyStats };
+		const sessionStats = () => {
+			const key = statsKey();
+			if (statsMemo.key !== key)
+				statsMemo = { key, attemptedAt: -Infinity, pending: false, usage: emptyStats };
+			const memo = statsMemo;
+			if (
+				!disposed &&
+				!memo.pending &&
+				performance.now() - memo.attemptedAt >= SESSION_STATS_TTL_MS
+			) {
+				memo.attemptedAt = performance.now();
+				const entries = ctx.sessionManager.getEntries();
+				const branch = ctx.sessionManager.getBranch();
+				if (Array.isArray(entries) && Array.isArray(branch)) {
+					memo.usage = measureUsage(entries, branch);
+				} else {
+					memo.pending = true;
+					void Promise.all([entries, branch])
+						.then(([all, activeBranch]) => {
+							if (disposed || memo !== statsMemo || key !== statsKey()) return;
+							memo.usage = measureUsage(all, activeBranch);
+							tui.requestRender();
+						})
+						.catch(() => {
+							// Keep cached stats if the session closed or the transcript could not be read.
+						})
+						.finally(() => {
+							memo.pending = false;
+							memo.attemptedAt = performance.now();
+						});
+				}
+			}
+			return { ...memo.usage, contextUsage: ctx.getContextUsage() };
 		};
 
 		const render = (width: number): string[] => {

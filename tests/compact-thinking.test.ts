@@ -973,3 +973,152 @@ test("thinking preview expands the full body and keeps that state across updateC
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+// OmO（senpi）运行时把 entry body 移进会话文件，getEntries / getBranch 返回受保护的
+// Promise：不 await 就迭代会抛 SessionReadNotAwaitedError，会话在等待期间关闭则 reject
+// SessionDisposedError。旧的同步实现直接 restoreDurationEntries(ctx.sessionManager.getBranch())
+// 在 OmO 上要么抛 not-awaited，要么把 Promise 当数组遍历（0 条 entry，时长丢失）。
+// guardedRead 复刻这两个失败模式：只有真正 await 的读取才能拿到数据。
+function guardedRead<T>(value: T) {
+	const promise = Promise.resolve(value);
+	// 独立原型：绝不能改 Promise.prototype，否则会污染同进程的其余用例。
+	const proto = Object.create(Promise.prototype);
+	const fail = () => {
+		const error = new Error("session read was not awaited");
+		error.name = "SessionReadNotAwaitedError";
+		throw error;
+	};
+	for (const key of [Symbol.iterator, "length", "0", "entries", "messages"])
+		Object.defineProperty(proto, key, { get: fail, configurable: true });
+	return Object.setPrototypeOf(promise, proto);
+}
+function guardedReject(name: string) {
+	const promise = Promise.reject(Object.assign(new Error(`${name} while read pending`), { name }));
+	promise.catch(() => {});
+	return promise;
+}
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test("session start and tree await guarded session reads to restore thinking durations", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-compact-thinking-async-read-"));
+	const previousDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	const timestamp = Date.now() - 90_000;
+	const durationEntry = (durationMs: number) => ({
+		type: "custom",
+		customType: "compact-thinking-duration",
+		data: { messageTimestamp: timestamp, contentIndex: 0, durationMs },
+	});
+	let entries: any[] = [durationEntry(7000)];
+	let failing: string | undefined;
+	const sessionManager = {
+		// OmO：getBranch 裁到当前 compaction 窗口，跨 compact 的旧条目只在 getEntries 里。
+		getBranch: () => (failing ? guardedReject(failing) : guardedRead([])),
+		getEntries: () => (failing ? guardedReject(failing) : guardedRead(entries)),
+	};
+	const uiCtx = themeCtx(sessionManager);
+	const { emit, pi } = runtime();
+	const restoredLabel = (): string => {
+		const msg = thinkingMessage(timestamp, false);
+		const component = new AssistantMessageComponent(msg, true) as any;
+		component.updateContent(msg);
+		return renderText(component).find((line) => line.startsWith("Thought for")) ?? "";
+	};
+	try {
+		installCompactThinking(pi, config);
+		emit("session_start", {}, uiCtx);
+		await tick();
+		assert.match(restoredLabel(), /^Thought for 7s/, "session_start awaits getEntries");
+		// 读取失败（dispose / body 丢失）：保留已恢复的时长，不清空、不抛。
+		failing = "SessionDisposedError";
+		emit("session_tree", {}, uiCtx);
+		await tick();
+		assert.match(restoredLabel(), /^Thought for 7s/, "a rejected read keeps restored durations");
+		// 下一次成功的 session_tree 覆盖旧值。
+		failing = undefined;
+		entries = [durationEntry(2400)];
+		emit("session_tree", {}, uiCtx);
+		await tick();
+		assert.match(restoredLabel(), /^Thought for 2s/, "later session_tree entries replace old ones");
+	} finally {
+		emit("session_shutdown", {}, uiCtx);
+		if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("compact thinking never renders against a session read that was not awaited", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-compact-thinking-not-awaited-"));
+	const previousDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	const original = AssistantMessageComponent.prototype.updateContent;
+	const sessionManager = {
+		getBranch: () => guardedRead([]),
+		getEntries: () => guardedRead([]),
+	};
+	const uiCtx = themeCtx(sessionManager);
+	const { emit, pi } = runtime();
+	try {
+		installCompactThinking(pi, config);
+		// 不抛 not-awaited：session_start 必须 await 后再用结果。
+		emit("session_start", {}, uiCtx);
+		await tick();
+		emit("session_tree", {}, uiCtx);
+		await tick();
+		assert.notEqual(AssistantMessageComponent.prototype.updateContent, original, "patch installed");
+	} finally {
+		emit("session_shutdown", {}, uiCtx);
+		if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("late activation awaits the branch instead of aliasing it to the entry list", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-compact-thinking-late-activation-"));
+	const previousDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	const timestamp = Date.now() - 30_000;
+	let branchReads = 0;
+	const sessionManager = {
+		getBranch: () => {
+			branchReads++;
+			return guardedRead([]);
+		},
+		getEntries: () =>
+			guardedRead([
+				{
+					type: "custom",
+					customType: "compact-thinking-duration",
+					data: { messageTimestamp: timestamp, contentIndex: 0, durationMs: 4000 },
+				},
+			]),
+	};
+	const uiCtx = themeCtx(sessionManager);
+	const first = runtime();
+	const second = runtime();
+	try {
+		installCompactThinking(first.pi, config);
+		first.emit("session_start", {}, uiCtx);
+		await tick();
+		// 同一 session_start 内第二个实例接管：走 late-activation 包装路径。
+		installCompactThinking(second.pi, config);
+		second.emit("session_start", {}, uiCtx);
+		await tick();
+		const msg = thinkingMessage(timestamp, false);
+		const component = new AssistantMessageComponent(msg, true) as any;
+		component.updateContent(msg);
+		assert.ok(
+			renderText(component).some((line) => line.startsWith("Thought for 4s")),
+			`late activation restores durations from the awaited entries, got: ${JSON.stringify(renderText(component))}`,
+		);
+		assert.equal(branchReads, 0, "no read is fabricated as a synchronous branch array");
+	} finally {
+		first.emit("session_shutdown", {}, uiCtx);
+		second.emit("session_shutdown", {}, uiCtx);
+		if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

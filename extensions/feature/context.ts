@@ -553,10 +553,10 @@ function previewValue(value: unknown): string {
 }
 
 /** 按真实请求的 systemPrompt、tools、messages 三部分同步组装计数与预览。 */
-export function collectContextBreakdown(
+export async function collectContextBreakdown(
 	ctx: ExtensionCommandContext,
 	allTools: ToolInfo[],
-): ContextBreakdown {
+): Promise<ContextBreakdown> {
 	const options = (ctx.getSystemPromptOptions?.() ?? {}) as BuildSystemPromptOptions;
 	const selectedTools = new Set(options.selectedTools ?? ["read", "bash", "edit", "write"]);
 	// prepareLoadout 隐藏的声明不会进请求：pi 把隐藏名字从 toolsAdded 和 selectedTools 里减掉，
@@ -597,7 +597,8 @@ export function collectContextBreakdown(
 
 	let memoryTokens = 0;
 	let skillsTokens = 0;
-	for (const projected of ctx.sessionManager.buildSessionProjection().entries) {
+	const projection = await ctx.sessionManager.buildSessionProjection();
+	for (const projected of projection.entries) {
 		const source = projected.sourceEntry;
 		for (const message of projected.messages) {
 			if (message.role === "system") {
@@ -701,7 +702,7 @@ export default function contextUsageExtension(pi: ExtensionAPI) {
 			const usage = ctx.getContextUsage();
 			const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
 			const tools = pi.getAllTools();
-			const breakdown = collectContextBreakdown(ctx, tools);
+			const breakdown = await collectContextBreakdown(ctx, tools);
 			const estimated = breakdown.parts.reduce((sum, part) => sum + part.tokens, 0);
 			// System / Memory / Skills / Tools definition 为固定项，capParts 时保持原值不压缩。
 			const fixedTokens = breakdown.parts.slice(0, 4).reduce((sum, part) => sum + part.tokens, 0);

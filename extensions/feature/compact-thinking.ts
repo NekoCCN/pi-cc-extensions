@@ -22,6 +22,7 @@ import {
 	styleCompactThinkingText,
 } from "../renderer/compact-mode.ts";
 import { refreshMountedTranscript } from "../renderer/transcript-refresh.ts";
+import { readAllSessionEntries } from "../utils/session-reads.ts";
 import { isTranscriptComponent } from "../renderer/transcript-scope.ts";
 import {
 	COMPACT_THINKING_OWNER,
@@ -126,7 +127,7 @@ let activeThinkingAnimationFrameQuery: (() => number) | undefined;
 let activeCompactSummarySetter: ((active: boolean) => void) | undefined;
 
 function restoreDurationEntries(
-	entries: Array<{ type: string; customType?: string; data?: unknown }>,
+	entries: Iterable<{ type: string; customType?: string; data?: unknown }>,
 	completedDurations: Map<number, Map<number, number>>,
 ) {
 	completedDurations.clear();
@@ -1007,31 +1008,70 @@ function compactThinking(pi: ExtensionAPI) {
 		finishThinking();
 	});
 
+	// 恢复持久化时长要读整段历史：OmO 的 getBranch 裁到当前 compaction 窗口，旧消息会丢；
+	// 而且所有 body 读取在 OmO 上都是受保护的 Promise，不 await 会抛 SessionReadNotAwaitedError。
+	// 读取失败（会话已 dispose / body 丢失）保留现有状态而不清空。
+	// 旧宿主（1.5.x 同步 SessionManager）仍然同步返回数组：这条路径完全同步执行，
+	// session_start 的副作用顺序不变；只有真拿到 Promise 时才 await（宿主会 await
+	// async handler，所以读取仍在事件完成前 settle）。
+	const restoreDurationsFromSession = (ctx: { sessionManager?: unknown }): Promise<void> | void => {
+		const read = readAllSessionEntries<{ type: string; customType?: string; data?: unknown }>(
+			ctx?.sessionManager,
+			undefined,
+			ctx as never,
+		);
+		if (Array.isArray(read)) {
+			restoreDurationEntries(read, completedDurations);
+			return;
+		}
+		if (!read) return;
+		return (async () => {
+			const entries = await read;
+			if (entries) restoreDurationEntries(entries, completedDurations);
+		})();
+	};
+
 	pi.on("session_start", (_event, ctx) => {
-		restoreDurationEntries(ctx.sessionManager.getBranch(), completedDurations);
-		activeTheme = ctx.ui.theme;
-		if (ctx.mode !== "tui") return;
+		const restored = restoreDurationsFromSession(ctx);
+		const finishStartup = () => {
+			activeTheme = ctx.ui.theme;
+			if (ctx.mode !== "tui") return;
 
-		// An empty widget gives the animation loop access to requestRender without
-		// enabling terminal mouse reporting or intercepting native scrollback input.
-		// setWidget 的 factory 同步执行，此刻补丁已安装。
-		ctx.ui.setWidget(WIDGET_ID, (tui) => {
-			activeTui = tui;
-			return { render: () => [], invalidate() {} };
-		});
+			// An empty widget gives the animation loop access to requestRender without
+			// enabling terminal mouse reporting or intercepting native scrollback input.
+			// setWidget 的 factory 同步执行，此刻补丁已安装。
+			ctx.ui.setWidget(WIDGET_ID, (tui) => {
+				activeTui = tui;
+				return { render: () => [], invalidate() {} };
+			});
 
-		// pi 在 reload/resume 时先于 session_start 用原始原型重建聊天组件
-		// （rebuildChatFromMessages / renderCurrentSessionState）。由共享的
-		// refreshMountedTranscript 扫描挂载树重绘这些组件，恢复 compact 渲染、
-		// 持久化时长与工具调用显示。
-		refreshMountedTranscript(activeTui);
-		activeTui?.requestRender(true);
+			// pi 在 reload/resume 时先于 session_start 用原始原型重建聊天组件
+			// （rebuildChatFromMessages / renderCurrentSessionState）。由共享的
+			// refreshMountedTranscript 扫描挂载树重绘这些组件，恢复 compact 渲染、
+			// 持久化时长与工具调用显示。
+			refreshMountedTranscript(activeTui);
+			activeTui?.requestRender(true);
+		};
+		// 同步宿主：当场完成，挂载树重建早于后续 session_start 处理（保持旧行为）。
+		if (!restored) {
+			finishStartup();
+			return;
+		}
+		// 异步宿主：等读取 settle 后再重绘，否则组件重建时还读不到时长。
+		return restored.then(finishStartup);
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
-		restoreDurationEntries(ctx.sessionManager.getBranch(), completedDurations);
-		refreshMountedTranscript(activeTui);
-		activeTui?.requestRender(true);
+		const restored = restoreDurationsFromSession(ctx);
+		const refresh = () => {
+			refreshMountedTranscript(activeTui);
+			activeTui?.requestRender(true);
+		};
+		if (!restored) {
+			refresh();
+			return;
+		}
+		return restored.then(refresh);
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
@@ -1082,18 +1122,10 @@ export function installCompactThinking(
 	const delegates = new Map<string, UpstreamHandler>();
 	const boundEvents = new Set<string>();
 
-	const restoreAllDurations = (ctx: any): any => {
-		const sessionManager = ctx?.sessionManager;
-		if (!sessionManager || typeof sessionManager.getEntries !== "function") return ctx;
-		return {
-			...ctx,
-			sessionManager: {
-				...sessionManager,
-				getBranch: () => sessionManager.getEntries(),
-			},
-		};
-	};
-
+	// 以前这里伪造过一个同步 ctx：把 getBranch 换成立即返回 getEntries() 的值，
+	// 让 session_tree 的恢复读到“整段历史”。OmO 的 body 读取是受保护的 Promise，
+	// 那样得到的是没被 await 的 Promise（要么抛 not-awaited，要么当空数组遍历）；
+	// 现在恢复逻辑自己 await getEntries，不需要也不应该改写 ctx。
 	const bind = (eventName: string) => {
 		if (boundEvents.has(eventName)) return;
 		boundEvents.add(eventName);
@@ -1101,7 +1133,7 @@ export function installCompactThinking(
 			if (!active) return;
 			const handler = delegates.get(eventName);
 			if (!handler) return;
-			handler(e, eventName === "session_tree" ? restoreAllDurations(ctx) : ctx);
+			handler(e, ctx);
 		});
 	};
 
@@ -1130,8 +1162,8 @@ export function installCompactThinking(
 		compactThinking({
 			on(eventName: string, handler: UpstreamHandler) {
 				if (eventName === "session_start") {
-					// Already inside session_start — run immediately.
-					handler(event, restoreAllDurations(ctx));
+					// Already inside session_start — run immediately, with the real ctx.
+					handler(event, ctx);
 					return;
 				}
 				if (eventName === "session_shutdown") {

@@ -484,7 +484,7 @@ export default function sessionReferenceExtension(pi: ExtensionAPI): void {
 				const messages =
 					reference.messages ??
 					(reference.path
-						? SessionManager.open(reference.path).buildSessionContext().messages
+						? (await SessionManager.open(reference.path).buildSessionContext()).messages
 						: (() => {
 								throw new Error("reference session is no longer available");
 							})());

@@ -17,7 +17,19 @@ import {
 
 initTheme("dark");
 
-test("context breakdown separates tools, results, and conversation without inflating estimates", () => {
+test("context breakdown awaits a session projection before computing the preview", async () => {
+	const projection = Promise.resolve({ entries: [], messages: [] });
+	Object.defineProperty(projection, "entries", {
+		get() {
+			throw new Error("Projection must be awaited");
+		},
+	});
+	const ctx = { sessionManager: { buildSessionProjection: () => projection } } as any;
+	const breakdown = await collectContextBreakdown(ctx, []);
+	assert.ok(breakdown.parts.length > 0);
+});
+
+test("context breakdown separates tools, results, and conversation without inflating estimates", async () => {
 	const ctx = {
 		getSystemPromptOptions: () => ({
 			cwd: "/repo",
@@ -81,7 +93,7 @@ test("context breakdown separates tools, results, and conversation without infla
 		},
 	] as any;
 
-	const breakdown = collectContextBreakdown(ctx, tools);
+	const breakdown = await collectContextBreakdown(ctx, tools);
 	const parts = breakdown.parts;
 	assert.deepEqual(
 		parts.map(({ label, color }) => [label, color]),
@@ -136,7 +148,7 @@ test("context breakdown separates tools, results, and conversation without infla
 	assert.equal(new Set(finalParts.map((part) => part.color)).size, 8);
 });
 
-test("context breakdown attributes embedded memory and skills once", () => {
+test("context breakdown attributes embedded memory and skills once", async () => {
 	const memory = "cccc";
 	const skills = [{ name: "ok", description: "desc", filePath: "/v" }];
 	const skillsText = formatSkillsForPrompt(skills as any).trim();
@@ -170,7 +182,7 @@ test("context breakdown attributes embedded memory and skills once", () => {
 		},
 	} as any;
 
-	const breakdown = collectContextBreakdown(ctx, []);
+	const breakdown = await collectContextBreakdown(ctx, []);
 	const systemTokens = breakdown.parts.find((part) => part.label === "System prompt")?.tokens ?? -1;
 	const memoryTokens = breakdown.parts.find((part) => part.label === "Memory")?.tokens ?? -1;
 	const skillsTokens = breakdown.parts.find((part) => part.label === "Skills")?.tokens ?? -1;
@@ -185,7 +197,7 @@ test("context breakdown attributes embedded memory and skills once", () => {
 	assert.ok(systemTokens < Math.ceil(sectionsText.length / 4));
 });
 
-test("context breakdown counts tool schemas once", () => {
+test("context breakdown counts tool schemas once", async () => {
 	const definition = {
 		name: "read",
 		description: "Read a file",
@@ -221,7 +233,7 @@ test("context breakdown counts tool schemas once", () => {
 	} as any;
 	const tools = [{ ...definition, promptGuidelines: [], sourceInfo: {} }] as any;
 
-	const breakdown = collectContextBreakdown(ctx, tools);
+	const breakdown = await collectContextBreakdown(ctx, tools);
 	const systemTokens = breakdown.parts.find((part) => part.label === "System prompt")?.tokens;
 	const toolTokens = breakdown.parts.find((part) => part.label === "Tools definition")?.tokens;
 	assert.equal(systemTokens, Math.ceil("base".length / 4));
@@ -509,7 +521,11 @@ test("showTextPreview scrollbar supports press and drag", async () => {
 type ContextOverlayEntry = { component: any; done: (action?: unknown) => void };
 
 /** /context 主弹框与预览共用 harness：每次 ui.custom 同步挂载一个 overlay 并记录。 */
-function contextDialogHarness(options: { mode?: string; hiddenTools?: string[] } = {}) {
+async function contextDialogHarness(options: { mode?: string; hiddenTools?: string[] } = {}) {
+	let onMount: () => void = () => {};
+	const mounted = new Promise<void>((resolve) => {
+		onMount = resolve;
+	});
 	const fg: Array<[string, string]> = [];
 	const bg: Array<[string, string]> = [];
 	const notifications: string[] = [];
@@ -587,6 +603,7 @@ function contextDialogHarness(options: { mode?: string; hiddenTools?: string[] }
 					const entry: ContextOverlayEntry = { component: undefined, done: resolve };
 					entry.component = factory(tui, theme, null, resolve);
 					overlays.push(entry);
+					onMount();
 				}),
 			notify: (message: string) => notifications.push(message),
 		},
@@ -607,13 +624,15 @@ function contextDialogHarness(options: { mode?: string; hiddenTools?: string[] }
 		},
 		getAllTools: () => tools,
 	} as any);
+	const running = handler("", ctx) as Promise<unknown>;
+	await Promise.race([mounted, running]);
 	return {
 		overlays,
 		fg,
 		bg,
 		notifications,
 		tui,
-		running: handler("", ctx) as Promise<unknown>,
+		running,
 		latest: () => overlays.at(-1)!,
 	};
 }
@@ -629,7 +648,7 @@ function partRows(lines: string[]): string[] {
 }
 
 test("context dialog renders every part row with right-aligned figures", async () => {
-	const dialog = contextDialogHarness();
+	const dialog = await contextDialogHarness();
 	const { component } = dialog.latest();
 	const lines = component.render(64);
 	assert.equal(lines.length, 16);
@@ -679,7 +698,7 @@ test("context dialog renders every part row with right-aligned figures", async (
 });
 
 test("context dialog paints usage figures and subtitle in the dim token color", async () => {
-	const dialog = contextDialogHarness();
+	const dialog = await contextDialogHarness();
 	dialog.latest().component.render(64);
 	const dim = dialog.fg.filter(([color]) => color === "dim").map(([, text]) => text);
 	assert.ok(dim.includes("35.5k / 1000k tokens (3.5%)"), "标题行用量走次级色");
@@ -694,7 +713,7 @@ test("context dialog paints usage figures and subtitle in the dim token color", 
 });
 
 test("context dialog cycles the selection with arrow keys", async () => {
-	const dialog = contextDialogHarness();
+	const dialog = await contextDialogHarness();
 	const { component } = dialog.latest();
 	const selectedIndex = () =>
 		partRows(component.render(64)).findIndex((row) => row.startsWith("│›"));
@@ -714,7 +733,7 @@ test("context dialog cycles the selection with arrow keys", async () => {
 });
 
 test("context dialog hovers rows and closes from the [esc] hitbox", async () => {
-	const dialog = contextDialogHarness();
+	const dialog = await contextDialogHarness();
 	const { component } = dialog.latest();
 	component.render(64);
 
@@ -736,7 +755,7 @@ test("context dialog hovers rows and closes from the [esc] hitbox", async () => 
 });
 
 test("context dialog closes from a raw SGR click on [esc]", async () => {
-	const dialog = contextDialogHarness();
+	const dialog = await contextDialogHarness();
 	const { component } = dialog.latest();
 	component.render(64);
 	// 局部 [esc] 在 (58..62, 1)；SGR 用 1-based 屏幕坐标。
@@ -748,7 +767,7 @@ test("context dialog closes from a raw SGR click on [esc]", async () => {
 });
 
 test("context dialog opens the preview chosen by a row click and returns after closing it", async () => {
-	const dialog = contextDialogHarness();
+	const dialog = await contextDialogHarness();
 	const main = dialog.latest();
 	main.component.render(64);
 	main.component.handleInput("\r");
@@ -768,7 +787,7 @@ test("context dialog opens the preview chosen by a row click and returns after c
 });
 
 test("context dialog keeps every line inside the narrow border", async () => {
-	const dialog = contextDialogHarness();
+	const dialog = await contextDialogHarness();
 	const lines = dialog.latest().component.render(44);
 	assert.ok(
 		lines.every((line: string) => visibleWidth(line) === 44),
@@ -785,7 +804,7 @@ test("context dialog keeps every line inside the narrow border", async () => {
 });
 
 test("context reports the breakdown through notify outside the TUI", async () => {
-	const dialog = contextDialogHarness({ mode: "rpc" });
+	const dialog = await contextDialogHarness({ mode: "rpc" });
 	await dialog.running;
 	assert.equal(dialog.overlays.length, 0, "非 TUI 模式不挂 overlay");
 	assert.equal(dialog.notifications.length, 1);
@@ -793,7 +812,7 @@ test("context reports the breakdown through notify outside the TUI", async () =>
 });
 
 test("context dialog opens the preview matched by a row click", async () => {
-	const dialog = contextDialogHarness();
+	const dialog = await contextDialogHarness();
 	const main = dialog.latest();
 	main.component.render(64);
 	// 局部 y=6 是 Memory 行。release 与右键都不能触发动作。
@@ -830,7 +849,7 @@ test("capParts zeroes the variable parts when usage equals the fixed sections", 
 	);
 });
 
-test("context breakdown keeps thinking, bash output and summaries in the preview", () => {
+test("context breakdown keeps thinking, bash output and summaries in the preview", async () => {
 	const ctx = {
 		getSystemPromptOptions: () => ({ cwd: "/repo", selectedTools: [] }),
 		sessionManager: {
@@ -858,7 +877,7 @@ test("context breakdown keeps thinking, bash output and summaries in the preview
 		},
 	} as any;
 
-	const breakdown = collectContextBreakdown(ctx, []);
+	const breakdown = await collectContextBreakdown(ctx, []);
 	const preview = breakdown.previews.contextFiles;
 	assert.match(preview, /## Assistant thinking\n\npondering/);
 	assert.match(preview, /## Bash\n\nCommand:\n\nls -la/);
@@ -918,7 +937,7 @@ test("showTextPreview falls back to notify when the TUI has no flash and reports
 // prepareLoadout 隐藏的声明不会进请求（codemode "only" 模式隐藏激活的 direct 工具就是
 // 这种情况）。/context 的 Tools definition 必须只统计真正发给模型的工具，否则会把十几个
 // 隐藏工具的 schema 也算进去，把总量显示成真实请求的好几倍。
-test("context breakdown skips declarations hidden by prepareLoadout", () => {
+test("context breakdown skips declarations hidden by prepareLoadout", async () => {
 	const ctxWith = (hiddenTools?: string[]) =>
 		({
 			getSystemPromptOptions: () => ({
@@ -965,11 +984,11 @@ test("context breakdown skips declarations hidden by prepareLoadout", () => {
 		},
 	] as any;
 
-	const toolsTokens = (breakdown: ReturnType<typeof collectContextBreakdown>) =>
+	const toolsTokens = (breakdown: Awaited<ReturnType<typeof collectContextBreakdown>>) =>
 		breakdown.parts.find((part) => part.label === "Tools definition")?.tokens ?? 0;
 
-	const unfiltered = collectContextBreakdown(ctxWith(undefined), tools);
-	const wire = collectContextBreakdown(ctxWith(["read"]), tools);
+	const unfiltered = await collectContextBreakdown(ctxWith(undefined), tools);
+	const wire = await collectContextBreakdown(ctxWith(["read"]), tools);
 
 	assert.ok(toolsTokens(wire) < toolsTokens(unfiltered), "hidden declarations are left out");
 	assert.match(wire.previews.tools, /Definition: codemode/);
@@ -982,14 +1001,17 @@ test("context breakdown skips declarations hidden by prepareLoadout", () => {
 	assert.match(unfiltered.previews.systemPrompt, /"read"/);
 
 	// 模式 on / 无 codemode：hiddenTools 为空，行为与之前一致。
-	assert.equal(toolsTokens(collectContextBreakdown(ctxWith([]), tools)), toolsTokens(unfiltered));
+	assert.equal(
+		toolsTokens(await collectContextBreakdown(ctxWith([]), tools)),
+		toolsTokens(unfiltered),
+	);
 	// hidden 里不在 selectedTools 的名字不影响计数。
 	assert.equal(
-		toolsTokens(collectContextBreakdown(ctxWith(["bash"]), tools)),
+		toolsTokens(await collectContextBreakdown(ctxWith(["bash"]), tools)),
 		toolsTokens(unfiltered),
 	);
 	// 全部隐藏 → 0 tokens，预览为空。
-	const allHidden = collectContextBreakdown(
+	const allHidden = await collectContextBreakdown(
 		ctxWith(["codemode", "ask_user_question", "read"]),
 		tools,
 	);
@@ -1000,9 +1022,9 @@ test("context breakdown skips declarations hidden by prepareLoadout", () => {
 // handler 路径：隐藏集合来自 ctx.getSystemPromptOptions().hiddenTools，
 // 因此弹框里「Tools definition」一行不再包含被 prepareLoadout 隐藏的工具。
 test("context dialog row drops hidden tools", async () => {
-	const visible = contextDialogHarness();
-	const hidden = contextDialogHarness({ hiddenTools: ["read"] });
-	const row = (dialog: ReturnType<typeof contextDialogHarness>) =>
+	const visible = await contextDialogHarness();
+	const hidden = await contextDialogHarness({ hiddenTools: ["read"] });
+	const row = (dialog: Awaited<ReturnType<typeof contextDialogHarness>>) =>
 		partRows(dialog.latest().component.render(64)).find((line) =>
 			line.includes("Tools definition"),
 		) ?? "";
