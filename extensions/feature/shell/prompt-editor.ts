@@ -2,7 +2,7 @@
  * 输入框圆角边框与 `❯` 提示符（issue #68）。
  *
  * `PromptEditor` 继承 `CustomEditor`：pi 的 setCustomEditorComponent 会自动接线
- * onSubmit/onChange/actionHandlers/autocomplete/工作状态指示器，本扩展只管渲染。
+ * onSubmit/onChange/actionHandlers/autocomplete/工作状态指示器，本扩展只补充前缀布局。
  *
  * 左侧内边距留出「边框 1 列 + ❯ 2 列 + 用户 editorPaddingX」。
  * 边框和提示符都跟随原生 thinking / bash mode 颜色。

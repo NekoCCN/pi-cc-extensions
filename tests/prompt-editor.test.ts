@@ -1,21 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { config } from "../extensions/config/config.ts";
 import {
 	ProcessTerminal,
 	TuiAltScreen,
 	stripTerminalSequences,
 	visibleWidth,
+	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
+import { config } from "../extensions/config/config.ts";
 import {
 	PromptEditor,
 	applyPromptEditor,
 	clearPromptEditor,
 	inputTextIndent,
 } from "../extensions/feature/shell/prompt-editor.ts";
-
-type EditorFactory = (tui: unknown, theme: unknown, keybindings: unknown) => unknown;
 
 const { KeybindingsManager } = await import(
 	new URL("./core/keybindings.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href
@@ -42,6 +41,64 @@ function renderTestEditor(): PromptEditor {
 		new KeybindingsManager(),
 	);
 }
+
+for (const { name, text, width, paddingX, x, y, expected } of [
+	{
+		name: "after the prefix",
+		text: "abcdefghi",
+		width: 30,
+		paddingX: 0,
+		x: 6,
+		y: 1,
+		expected: "abcXdefghi",
+	},
+	{
+		name: "on a wrapped wide character",
+		text: "abc中fgh",
+		width: 11,
+		paddingX: 1,
+		x: 5,
+		y: 2,
+		expected: "abcX中fgh",
+	},
+	{
+		name: "when the terminal clamps the padding",
+		text: "abc",
+		width: 4,
+		paddingX: 0,
+		x: 1,
+		y: 1,
+		expected: "Xabc",
+	},
+]) {
+	test(`click positions the prompt cursor ${name}`, () => {
+		const editor = renderTestEditor();
+		editor.setPaddingX(paddingX);
+		editor.setText(text);
+		const height = editor.render(width).length;
+		const event: TuiMouseEvent = {
+			type: "click",
+			button: "left",
+			x,
+			y,
+			screenX: x,
+			screenY: y,
+			width,
+			height,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		};
+		assert.equal(editor.handleMouse({ ...event, type: "drag" }), undefined);
+		assert.equal(editor.handleMouse(event)?.handled, true);
+		assert.equal(editor.getPaddingX(), paddingX);
+
+		editor.handleInput("X");
+		assert.equal(editor.getText(), expected);
+	});
+}
+
+type EditorFactory = (tui: unknown, theme: unknown, keybindings: unknown) => unknown;
 
 test("rounds the frame around multiline input with one prompt and honors editor padding", (t) => {
 	useEditorPrefix(t, true);
